@@ -1,42 +1,63 @@
+//! RPF9 plaintext header parsing and serialization.
+
 use crate::error::{Error, Result};
-use crate::{HEADER_SIZE, MAGIC, RECORD_SIZE};
+use crate::{HEADER_SIZE, MAGIC};
 
 /// A parsed RPF9 header.
+///
+/// The header is plaintext and 64 bytes long. The names follow the format
+/// write-ups in `forge9` and `vicerpf`: `payload_start` is the end of the TOC,
+/// `split` is the TOC end (start of the trailer), and the 16-bit pair at
+/// `0x20` is the column count, not a version.
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
     /// Offset of the header in the buffer. Not encoded.
     pub at: usize,
-    /// Payload start, including both record regions.
+    /// End of the encrypted TOC / start of the data region.
     pub payload_start: u32,
-    /// End of the first region / start of the second region.
+    /// TOC end (start of the trailer). Also called `toc_end`.
     pub split: u32,
-    /// Trailer length at the end of the archive.
+    /// Length of the block after the last entry.
     pub trailer_size: u32,
     /// Archive id.
     pub id: u64,
-    /// `(generation << 16) | 0x7A00`.
-    pub generation_word: u32,
-    /// Constant `0x150` in every observed header.
-    pub constant_1c: u32,
-    /// High half of the version pair at `0x20`.
-    pub version_high: u16,
-    /// Low half of the version pair at `0x22`.
-    pub version_low: u16,
+    /// `(generation << 16) | chunk_directory_length` at `0x18`.
+    pub gen_word: u32,
+    /// Length in bytes of TOC section B.
+    pub chunk_data_len: u32,
+    /// Number of column descriptors in the TOC.
+    pub columns: u16,
+    /// Number of trailer columns (the last descriptors).
+    pub trailer_columns: u16,
     /// Declared entry count, directories included.
     pub entry_count: u32,
-    /// Profile / key-slot style id.
-    pub profile_id: u32,
-    /// `0x90F01` or `0x90F02`.
-    pub flags: u32,
-    /// Constant `0x10` in every observed header.
-    pub constant_30: u32,
-    /// Zero in every observed header.
-    pub zero_34: u32,
-    /// Zero in every observed header.
-    pub reserved: [u32; 2],
+    /// Archive class / build-metadata word at `0x28`.
+    pub class: u32,
+    /// Width in bytes of a column index (1, 2 or 4).
+    pub index_width: u8,
+    /// Layout flags at `0x2D`. Bit 0 means 16-byte-aligned sections.
+    pub section_flags: u8,
+    /// TOC cipher descriptor at `0x2E`: `>> 1` selects the key, bit 0 the stream mode.
+    pub crypt: u8,
+    /// Bytes of section B after the signature chunk.
+    pub digest_len: u32,
+    /// Unparsed tail `0x34..0x40`.
+    pub reserved: [u8; 12],
 }
 
 impl Header {
+    /// Parses a header at `at`.
+    ///
+    /// ```
+    /// let mut data = [0u8; 0x80];
+    /// data[..4].copy_from_slice(b"9FPR");
+    /// data[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+    /// data[8..12].copy_from_slice(&0x40u32.to_le_bytes());
+    /// let header = rpf9::Header::parse(&data, 0)?;
+    /// assert_eq!(header.payload_start, 0x80);
+    /// assert_eq!(header.toc_end(), 0x40);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn parse(data: &[u8], at: usize) -> Result<Self> {
         let end = at
             .checked_add(HEADER_SIZE)
@@ -62,16 +83,10 @@ impl Header {
                 reason: "payload start below 0x40",
             });
         }
-        if (split as usize) < HEADER_SIZE {
+        if (split as usize) < HEADER_SIZE || split > payload_start {
             return Err(Error::InvalidHeader {
                 at,
-                reason: "split before header",
-            });
-        }
-        if split > payload_start {
-            return Err(Error::InvalidHeader {
-                at,
-                reason: "split past payload start",
+                reason: "TOC end outside the header/TOC range",
             });
         }
         if at
@@ -83,18 +98,10 @@ impl Header {
                 reason: "payload start past buffer",
             });
         }
-        if !(split as usize - HEADER_SIZE).is_multiple_of(RECORD_SIZE) {
-            return Err(Error::InvalidHeader {
-                at,
-                reason: "first region is not 16-byte aligned",
-            });
-        }
-        if !((payload_start - split) as usize).is_multiple_of(RECORD_SIZE) {
-            return Err(Error::InvalidHeader {
-                at,
-                reason: "second region is not 16-byte aligned",
-            });
-        }
+
+        let gen_word = u32::from_le_bytes(h[0x18..0x1C].try_into().unwrap());
+        let mut reserved = [0u8; 12];
+        reserved.copy_from_slice(&h[0x34..0x40]);
 
         Ok(Self {
             at,
@@ -102,52 +109,84 @@ impl Header {
             split,
             trailer_size: u32::from_le_bytes(h[0x0C..0x10].try_into().unwrap()),
             id: u64::from_le_bytes(h[0x10..0x18].try_into().unwrap()),
-            generation_word: u32::from_le_bytes(h[0x18..0x1C].try_into().unwrap()),
-            constant_1c: u32::from_le_bytes(h[0x1C..0x20].try_into().unwrap()),
-            version_high: u16::from_le_bytes(h[0x20..0x22].try_into().unwrap()),
-            version_low: u16::from_le_bytes(h[0x22..0x24].try_into().unwrap()),
+            gen_word,
+            chunk_data_len: u32::from_le_bytes(h[0x1C..0x20].try_into().unwrap()),
+            columns: u16::from_le_bytes(h[0x20..0x22].try_into().unwrap()),
+            trailer_columns: u16::from_le_bytes(h[0x22..0x24].try_into().unwrap()),
             entry_count: u32::from_le_bytes(h[0x24..0x28].try_into().unwrap()),
-            profile_id: u32::from_le_bytes(h[0x28..0x2C].try_into().unwrap()),
-            flags: u32::from_le_bytes(h[0x2C..0x30].try_into().unwrap()),
-            constant_30: u32::from_le_bytes(h[0x30..0x34].try_into().unwrap()),
-            zero_34: u32::from_le_bytes(h[0x34..0x38].try_into().unwrap()),
-            reserved: [
-                u32::from_le_bytes(h[0x38..0x3C].try_into().unwrap()),
-                u32::from_le_bytes(h[0x3C..0x40].try_into().unwrap()),
-            ],
+            class: u32::from_le_bytes(h[0x28..0x2C].try_into().unwrap()),
+            index_width: h[0x2C],
+            section_flags: h[0x2D],
+            crypt: h[0x2E],
+            digest_len: u32::from_le_bytes(h[0x30..0x34].try_into().unwrap()),
+            reserved,
         })
     }
 
-    pub fn empty(version_high: u16, version_low: u16) -> Self {
+    /// A zeroed header template with valid size fields.
+    ///
+    /// ```
+    /// let header = rpf9::Header::empty();
+    /// assert_eq!(header.payload_start, 0x40);
+    /// assert_eq!(header.index_width, 1);
+    /// ```
+    pub fn empty() -> Self {
         Self {
             at: 0,
             payload_start: HEADER_SIZE as u32,
             split: HEADER_SIZE as u32,
             trailer_size: 0,
             id: 0,
-            generation_word: 0,
-            constant_1c: 0,
-            version_high,
-            version_low,
+            gen_word: 0,
+            chunk_data_len: 0,
+            columns: 0,
+            trailer_columns: 0,
             entry_count: 0,
-            profile_id: 0,
-            flags: 0,
-            constant_30: 0,
-            zero_34: 0,
-            reserved: [0; 2],
+            class: 0,
+            index_width: 1,
+            section_flags: 1,
+            crypt: 0,
+            digest_len: 0,
+            reserved: [0; 12],
         }
     }
 
-    /// Generation extracted from the generation word.
-    pub fn generation(&self) -> u16 {
-        (self.generation_word >> 16) as u16
+    /// Number of 8-byte chunk-directory records in section A.
+    ///
+    /// ```
+    /// assert_eq!(rpf9::Header::empty().chunk_dir_len(), 0);
+    /// ```
+    pub fn chunk_dir_len(&self) -> usize {
+        (self.gen_word >> 16) as usize
     }
 
-    /// Version pair as `(high, low)`.
-    pub fn version(&self) -> (u16, u16) {
-        (self.version_high, self.version_low)
+    /// Constant low 16 bits of the `0x18` word (`0x7A00` in retail archives).
+    ///
+    /// ```
+    /// assert_eq!(rpf9::Header::empty().gen_magic(), 0);
+    /// ```
+    pub fn gen_magic(&self) -> u16 {
+        self.gen_word as u16
     }
 
+    /// End of the TOC (start of the trailer).
+    ///
+    /// ```
+    /// assert_eq!(rpf9::Header::empty().toc_end(), 0x40);
+    /// ```
+    pub fn toc_end(&self) -> u32 {
+        self.split
+    }
+
+    /// Serializes the header to its 64-byte representation.
+    ///
+    /// ```
+    /// let header = rpf9::Header::empty();
+    /// let bytes = header.to_bytes();
+    /// assert_eq!(&bytes[..4], b"9FPR");
+    /// assert_eq!(rpf9::Header::parse(&bytes, 0)?.payload_start, 0x40);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
         let mut bytes = [0u8; HEADER_SIZE];
         bytes[..4].copy_from_slice(&MAGIC);
@@ -155,31 +194,32 @@ impl Header {
         bytes[0x08..0x0C].copy_from_slice(&self.split.to_le_bytes());
         bytes[0x0C..0x10].copy_from_slice(&self.trailer_size.to_le_bytes());
         bytes[0x10..0x18].copy_from_slice(&self.id.to_le_bytes());
-        bytes[0x18..0x1C].copy_from_slice(&self.generation_word.to_le_bytes());
-        bytes[0x1C..0x20].copy_from_slice(&self.constant_1c.to_le_bytes());
-        bytes[0x20..0x22].copy_from_slice(&self.version_high.to_le_bytes());
-        bytes[0x22..0x24].copy_from_slice(&self.version_low.to_le_bytes());
+        bytes[0x18..0x1C].copy_from_slice(&self.gen_word.to_le_bytes());
+        bytes[0x1C..0x20].copy_from_slice(&self.chunk_data_len.to_le_bytes());
+        bytes[0x20..0x22].copy_from_slice(&self.columns.to_le_bytes());
+        bytes[0x22..0x24].copy_from_slice(&self.trailer_columns.to_le_bytes());
         bytes[0x24..0x28].copy_from_slice(&self.entry_count.to_le_bytes());
-        bytes[0x28..0x2C].copy_from_slice(&self.profile_id.to_le_bytes());
-        bytes[0x2C..0x30].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x30..0x34].copy_from_slice(&self.constant_30.to_le_bytes());
-        bytes[0x34..0x38].copy_from_slice(&self.zero_34.to_le_bytes());
-        bytes[0x38..0x3C].copy_from_slice(&self.reserved[0].to_le_bytes());
-        bytes[0x3C..0x40].copy_from_slice(&self.reserved[1].to_le_bytes());
+        bytes[0x28..0x2C].copy_from_slice(&self.class.to_le_bytes());
+        bytes[0x2C] = self.index_width;
+        bytes[0x2D] = self.section_flags;
+        bytes[0x2E] = self.crypt;
+        bytes[0x30..0x34].copy_from_slice(&self.digest_len.to_le_bytes());
+        bytes[0x34..0x40].copy_from_slice(&self.reserved);
         bytes
     }
 
+    /// Writes the 64-byte header to `out`.
+    ///
+    /// ```
+    /// let header = rpf9::Header::empty();
+    /// let mut out = Vec::new();
+    /// header.write_to(&mut out)?;
+    /// assert_eq!(out.len(), 0x40);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn write_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
         out.write_all(&self.to_bytes())
     }
 
-    /// Number of 16-byte records in the first region.
-    pub fn first_records(&self) -> usize {
-        (self.split as usize).saturating_sub(HEADER_SIZE) / RECORD_SIZE
-    }
 
-    /// Number of 16-byte records in the second region.
-    pub fn second_records(&self) -> usize {
-        (self.payload_start as usize).saturating_sub(self.split as usize) / RECORD_SIZE
-    }
 }

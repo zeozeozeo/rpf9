@@ -30,7 +30,7 @@ enum Kind {
     name = "rpf9-cli",
     bin_name = "rpf9-cli",
     version,
-    about = "Inspect, preview and extract GTA VI RPF9 archives"
+    about = "Inspect, preview and extract RPF9 archives"
 )]
 struct Cli {
     /// Archive to inspect.
@@ -87,12 +87,17 @@ struct Cli {
     /// Copy the archive byte-for-byte.
     #[arg(short, long, value_name = "FILE")]
     copy: Option<PathBuf>,
+
+    /// Optional name dictionary (`hash name` or `name` lines).
+    #[arg(long, value_name = "FILE")]
+    names: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     let mapped = rpf9::MappedFile::open(&cli.archive)?;
     let rpf = mapped.parse()?;
+    let dict = cli.names.as_ref().map(rpf9::Dict::load).transpose()?;
 
     let quiet = cli.dump.is_some() || cli.hexdump.is_some() || cli.text.is_some();
     if !cli.json && !quiet {
@@ -130,7 +135,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if cli.list {
         println!("entries:");
         for entry in entries.iter().take(cli.limit) {
-            print_entry(&rpf, entry);
+            print_entry(&rpf, entry, dict.as_ref());
         }
         if entries.len() > cli.limit {
             println!("  … {} more", entries.len() - cli.limit);
@@ -138,7 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if let Some(dir) = &cli.extract {
-        extract(&rpf, &entries, dir)?;
+        extract(&rpf, &entries, dir, dict.as_ref())?;
     }
     for (selector, mode) in [
         (cli.dump.as_deref(), Output::Raw),
@@ -183,44 +188,77 @@ fn report(path: &Path, rpf: &Rpf<'_>) {
         rpf.has_graph()
     );
     println!(
-        "  version {}.{} gen {:#x} files {} group {:#x} flags {:#x}",
-        header.version_high,
-        header.version_low,
-        header.generation(),
+        "  section A {} gen-magic {:#x} declared entries {} (dirs incl.) columns {} (+{} trailer) class {:#x}",
+        header.chunk_dir_len(),
+        header.gen_magic(),
         header.entry_count,
-        header.profile_id,
-        header.flags
+        header.columns,
+        header.trailer_columns,
+        header.class
     );
     println!(
-        "  payload {:#x} split {:#x} trailer {:#x}",
-        header.payload_start, header.split, header.trailer_size
+        "  toc {:#x}..{:#x} trailer {:#x} index width {} crypt {:#x}",
+        rpf9::HEADER_SIZE,
+        header.toc_end(),
+        header.trailer_size,
+        header.index_width,
+        header.crypt
     );
     let zlib = rpf
         .entries()
         .iter()
         .filter(|e| e.is_zlib(rpf.data()))
         .count();
+    let chunked = rpf
+        .entries()
+        .iter()
+        .filter(|e| !e.chunks.is_empty())
+        .count();
     let total: u64 = rpf.entries().iter().map(|e| e.size).sum();
+    let decoded: u64 = rpf
+        .entries()
+        .iter()
+        .map(|e| e.decoded_size.unwrap_or(e.size))
+        .sum();
     println!(
-        "entries: {} ({} zlib, {} raw, {} bytes physical)",
+        "files: {} ({} zlib, {} chunked, {} stored; stored {} bytes, decoded {} bytes)",
         rpf.entries().len(),
         zlib,
-        rpf.entries().len() - zlib,
-        total
+        chunked,
+        rpf.entries().len() - zlib - chunked,
+        total,
+        decoded
     );
 }
 
-fn print_entry(rpf: &Rpf<'_>, entry: &Entry) {
+fn print_entry(rpf: &Rpf<'_>, entry: &Entry, dict: Option<&rpf9::Dict>) {
+    let ty = entry
+        .type_byte
+        .map(|t| rpf9::names::type_ext(t).to_string())
+        .unwrap_or_else(|| "-".into());
+    let kind = if !entry.chunks.is_empty() {
+        "chunked"
+    } else if entry.is_zlib(rpf.data()) {
+        "zlib"
+    } else {
+        "raw"
+    };
+    let digest = entry
+        .digest
+        .map(|d| format!("  digest {d:016x}"))
+        .unwrap_or_default();
     println!(
-        "  #{:<4} {:#010x}..{:#010x}  {:>10}  size {:#010x} aux {:#010x} flags {:#06x}{}",
+        "  #{:<4} {:#010x}..{:#010x} stored {:>10} decoded {:>10} type {:<5} flags {:#06x} {:<7} {}{}",
         entry.index,
         entry.offset,
         entry.offset + entry.size,
         entry.size,
-        entry.size_hint,
-        entry.aux,
+        entry.decoded_size.unwrap_or(entry.size),
+        ty,
         entry.flags,
-        if entry.is_zlib(rpf.data()) { "  zlib" } else { "  raw" }
+        kind,
+        rpf.entry_name(entry, dict),
+        digest
     );
 }
 
@@ -273,12 +311,13 @@ fn extract(
     rpf: &Rpf<'_>,
     entries: &[&Entry],
     dir: &Path,
+    dict: Option<&rpf9::Dict>,
 ) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(dir)?;
     let mut written = 0;
     for entry in entries {
         let bytes = rpf.read(entry)?;
-        let name = format!("{:08x}.{}", entry.offset, rpf9::reader::sniff_ext(&bytes));
+        let name = rpf.entry_name(entry, dict);
         fs::write(dir.join(name), &bytes)?;
         written += 1;
     }
@@ -326,13 +365,19 @@ fn print_json(entries: &[&Entry]) -> Result<(), Box<dyn Error>> {
         let comma = if i + 1 == entries.len() { "" } else { "," };
         writeln!(
             out,
-            "  {{\"index\":{},\"offset\":{},\"size\":{},\"size_hint\":{},\"aux\":{},\"flags\":{}}}{}",
+            "  {{\"index\":{},\"offset\":{},\"stored\":{},\"decoded\":{},\"type\":{},\"flags\":{},\"name_hash\":{},\"name_hash64\":{},\"chunk_fmt\":{},\"lead\":{},\"digest\":{},\"trailer\":{}}}{}",
             entry.index,
             entry.offset,
             entry.size,
-            entry.size_hint,
-            entry.aux,
+            entry.decoded_size.map_or("null".to_string(), |d| d.to_string()),
+            entry.type_byte.map_or("null".to_string(), |t| t.to_string()),
             entry.flags,
+            entry.name_hash.map_or("null".to_string(), |h| h.to_string()),
+            entry.name_hash64.map_or("null".to_string(), |h| format!("\"{h:016x}\"")),
+            entry.chunk_fmt,
+            entry.lead,
+            entry.digest.map_or("null".to_string(), |d| format!("\"{d:016x}\"")),
+            entry.trailer.len(),
             comma
         )?;
     }

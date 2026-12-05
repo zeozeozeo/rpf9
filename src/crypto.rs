@@ -6,12 +6,50 @@ use crate::error::{Error, Result};
 
 const TABLES: &[u8; 0x5000] = include_bytes!("../data/tables.bin");
 const KEYS: &[u8; 9 * 0x10f4] = include_bytes!("../data/keys.bin");
+const ENC_TABLES: &[u8; 0x5000] = include_bytes!("../data/enc_tables.bin");
+const ENC_KEYS: &[u8; 8 * 0x10f4] = include_bytes!("../data/enc_keys.bin");
 
+/// Number of embedded TOC (CBC decrypting) key blobs.
 pub const KEY_COUNT: usize = 9;
-/// Key blob size after the 4-byte family magic.
+/// Key ids of the embedded TOC key blobs, in blob order. Key 0 also answers to id 3.
+pub const KEY_IDS: [u32; KEY_COUNT] = [
+    0x0000_0001,
+    0x1000_0015,
+    0x1000_0016,
+    0x1000_0017,
+    0x1000_0018,
+    0x1000_0019,
+    0x1000_001a,
+    0x1000_0001,
+    0x1000_0002,
+];
+/// Number of embedded file-data (CTR encrypting) key blobs.
+pub const ENC_KEY_COUNT: usize = 8;
+/// Key ids of the embedded file-data key blobs, in blob order.
+pub const ENC_KEY_IDS: [u32; ENC_KEY_COUNT] = [
+    0x1000_0029,
+    0x1000_002a,
+    0x1000_002b,
+    0x1000_002c,
+    0x1000_002d,
+    0x1000_002e,
+    0x1000_002f,
+    0x1000_0030,
+];
+/// Bytes of key state after the 4-byte magic in a key blob.
 pub const STATE_SIZE: usize = 0x10f0;
 
-/// CBC initialisation vector used for the first table region.
+/// Fixed IV of TOC cipher type 4 (key id `0x10000001`).
+pub const TOC_IV_KEY4: [u8; 16] = [
+    0xfa, 0x0e, 0xd6, 0x53, 0x4c, 0xad, 0x7a, 0xc1, 0x0e, 0xc6, 0x5f, 0xba, 0xae, 0xd6, 0x01, 0xd6,
+];
+
+/// Fixed IV of TOC cipher type 1 (key id `1`).
+pub const TOC_IV_KEY1: [u8; 16] = [
+    0x27, 0xb3, 0xa6, 0xd5, 0x3f, 0x7d, 0xd6, 0xb1, 0x55, 0x24, 0xd8, 0x31, 0x8a, 0x33, 0x75, 0x82,
+];
+
+/// CBC initialisation vector used by the old fallback key trial.
 pub const TAG_IV: [u8; 16] = [
     0xc1, 0x7a, 0xad, 0x4c, 0x53, 0xd6, 0x0e, 0xfa, 0xd6, 0x01, 0xd6, 0xae, 0xba, 0x5f, 0xc6, 0x0e,
 ];
@@ -166,7 +204,28 @@ pub struct KeySchedule {
 }
 
 impl KeySchedule {
-    /// Expands key blob `index` into a schedule.
+    /// Index of the embedded TOC key with `id`, if present.
+    ///
+    /// ```
+    /// assert_eq!(
+    ///     rpf9::crypto::KeySchedule::index_of_id(0x1000_0001),
+    ///     Some(7)
+    /// );
+    /// assert_eq!(rpf9::crypto::KeySchedule::index_of_id(3), Some(0));
+    /// ```
+    pub fn index_of_id(id: u32) -> Option<usize> {
+        let id = if id == 3 { 1 } else { id };
+        KEY_IDS.iter().position(|&key| key == id)
+    }
+
+    /// Expands TOC key blob `index` into a schedule.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::KeySchedule::from_index(0)?;
+    /// let plain = [0u8; 16];
+    /// assert_eq!(schedule.decrypt_block(&plain).len(), 16);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn from_index(index: usize) -> Result<Self> {
         if index >= KEY_COUNT {
             return Err(Error::UnknownKey { index });
@@ -192,6 +251,14 @@ impl KeySchedule {
     }
 
     /// Decrypts one 16-byte block.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::KeySchedule::from_index(0)?;
+    /// let cipher = [0x42u8; 16];
+    /// let plain = schedule.decrypt_block(&cipher);
+    /// assert_ne!(plain, cipher);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn decrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
         let rk = &self.round_keys;
         let mut w5 = u32::from_be_bytes([
@@ -302,6 +369,16 @@ impl KeySchedule {
     }
 
     /// CBC-decrypts `data` in place. `data.len()` must be a multiple of 16.
+    /// CBC-decrypts `data` in place. `data.len()` must be a multiple of 16.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::KeySchedule::from_index(0)?;
+    /// let mut data = [0u8; 32];
+    /// schedule.encrypt_cbc(&mut data, &[0u8; 16]);
+    /// schedule.decrypt_cbc(&mut data, &[0u8; 16]);
+    /// assert_eq!(data, [0u8; 32]);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn decrypt_cbc(&self, data: &mut [u8], iv: &[u8; 16]) {
         let mut previous = *iv;
         for block in data.chunks_exact_mut(16) {
@@ -315,7 +392,23 @@ impl KeySchedule {
         }
     }
 
-    /// Encrypts one 16-byte block; the inverse of [`Self::decrypt_block`].
+    /// Encrypts one 16-byte block with the forward cipher.
+    /// Encrypts one 16-byte block with the forward cipher.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::KeySchedule::from_index(0)?;
+    /// let plain = [0x11u8; 16];
+    /// assert_eq!(schedule.encrypt_block(&schedule.decrypt_block(&plain)), plain);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
+    /// Encrypts one 16-byte block with the forward file-data cipher.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::EncryptSchedule::from_index(0)?;
+    /// let out = schedule.encrypt_block(&[0u8; 16]);
+    /// assert_eq!(out.len(), 16);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
         let rk = &self.round_keys;
         let inverse = InverseRound::get();
@@ -342,6 +435,15 @@ impl KeySchedule {
     }
 
     /// CBC-encrypts `data` in place. `data.len()` must be a multiple of 16.
+    /// CBC-encrypts `data` in place. `data.len()` must be a multiple of 16.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::KeySchedule::from_index(0)?;
+    /// let mut data = [0u8; 16];
+    /// schedule.encrypt_cbc(&mut data, &[0u8; 16]);
+    /// assert_ne!(data, [0u8; 16]);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
     pub fn encrypt_cbc(&self, data: &mut [u8], iv: &[u8; 16]) {
         let mut previous = *iv;
         for block in data.chunks_exact_mut(16) {
@@ -353,6 +455,173 @@ impl KeySchedule {
             block.copy_from_slice(&previous);
         }
     }
+
+}
+
+/// Forward (encrypting) schedule for the file-data cipher.
+///
+/// The file cipher uses the game's forward tables, not the inverse tables of
+/// the TOC cipher. The blob layout is the same 4340 bytes as a TOC key but
+/// starts with magic `0x2718CE5D`.
+pub struct EncryptSchedule {
+    round_keys: [u32; 60],
+    fin: [[u8; 256]; 16],
+}
+
+impl EncryptSchedule {
+    /// Expands file-data key blob `index` into a forward schedule.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::EncryptSchedule::from_index(0)?;
+    /// assert_eq!(schedule.encrypt_block(&[0u8; 16]).len(), 16);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
+    pub fn from_index(index: usize) -> Result<Self> {
+        if index >= ENC_KEY_COUNT {
+            return Err(Error::UnknownKey { index });
+        }
+        let at = index * 0x10f4;
+        let blob = &ENC_KEYS[at..at + 0x10f4];
+        if blob[..4] != [0x5d, 0xce, 0x18, 0x27] {
+            return Err(Error::UnknownKey { index });
+        }
+        let mut round_keys = [0u32; 60];
+        for (i, key) in round_keys.iter_mut().enumerate() {
+            let o = 4 + i * 4;
+            *key = u32::from_le_bytes([blob[o], blob[o + 1], blob[o + 2], blob[o + 3]]);
+        }
+        let fin = std::array::from_fn(|t| {
+            let o = 4 + 0xf0 + t * 0x100;
+            std::array::from_fn(|i| blob[o + i])
+        });
+        Ok(Self { round_keys, fin })
+    }
+
+    /// Index of the embedded file-data key with `id`, if present.
+    ///
+    /// ```
+    /// assert_eq!(
+    ///     rpf9::crypto::EncryptSchedule::index_of_id(0x1000_002e),
+    ///     Some(5)
+    /// );
+    /// assert_eq!(rpf9::crypto::EncryptSchedule::index_of_id(0), None);
+    /// ```
+    pub fn index_of_id(id: u32) -> Option<usize> {
+        ENC_KEY_IDS.iter().position(|&key| key == id)
+    }
+
+    /// Encrypts one 16-byte block with the forward cipher.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::KeySchedule::from_index(0)?;
+    /// let plain = [0x11u8; 16];
+    /// assert_eq!(schedule.encrypt_block(&schedule.decrypt_block(&plain)), plain);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
+    /// Encrypts one 16-byte block with the forward file-data cipher.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::EncryptSchedule::from_index(0)?;
+    /// let out = schedule.encrypt_block(&[0u8; 16]);
+    /// assert_eq!(out.len(), 16);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
+    pub fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+        let rk = &self.round_keys;
+        let inb = |t: usize, x: u8| ENC_TABLES[t * 0x100 + x as usize];
+        let ttable = |t: usize, x: usize| {
+            let at = 0x1000 + t * 0x400 + x * 4;
+            u32::from_le_bytes([
+                ENC_TABLES[at],
+                ENC_TABLES[at + 1],
+                ENC_TABLES[at + 2],
+                ENC_TABLES[at + 3],
+            ])
+        };
+        let mut s: [u32; 4] = std::array::from_fn(|w| {
+            (u32::from(inb(4 * w, input[4 * w])) << 24)
+                | (u32::from(inb(4 * w + 1, input[4 * w + 1])) << 16)
+                | (u32::from(inb(4 * w + 2, input[4 * w + 2])) << 8)
+                | u32::from(inb(4 * w + 3, input[4 * w + 3]))
+        });
+        for w in 0..4 {
+            s[w] ^= rk[w];
+        }
+        let mut k = 4;
+        for _ in 0..13 {
+            s = std::array::from_fn(|c| {
+                let mut acc = rk[k + c];
+                for r in 0..4 {
+                    let col = (c + r) % 4;
+                    let table = (4 * c + 5 * r) % 16;
+                    acc ^= ttable(table, ((s[col] >> (24 - 8 * r)) & 0xff) as usize);
+                }
+                acc
+            });
+            k += 4;
+        }
+        std::array::from_fn(|i| {
+            let (c, r) = (i / 4, i % 4);
+            self.fin[i][((s[(c + r) % 4] >> (24 - 8 * r)) & 0xff) as usize]
+        })
+    }
+
+    /// CTR-decrypts the encrypted spans of a file-data payload.
+    ///
+    /// The AES counter is 128-bit big-endian starting at `iv`; only the
+    /// `head`/`enc`/`tail` spans returned by [`stripes`] are touched.
+    ///
+    /// ```
+    /// let schedule = rpf9::crypto::EncryptSchedule::from_index(0)?;
+    /// let mut data = [0u8; 16];
+    /// let iv = [0u8; 16];
+    /// schedule.ctr_stripes(&mut data, &iv, [16, 0, 0, 0]);
+    /// schedule.ctr_stripes(&mut data, &iv, [16, 0, 0, 0]);
+    /// assert_eq!(data, [0u8; 16]);
+    /// # Ok::<(), rpf9::Error>(())
+    /// ```
+    pub fn ctr_stripes(&self, data: &mut [u8], iv: &[u8; 16], [head, enc, skip, tail]: [u64; 4]) {
+        let iv = u128::from_be_bytes(*iv);
+        for (a, b) in stripes(data.len() as u64, head, enc, skip, tail) {
+            let mut pos = a;
+            while pos < b {
+                let counter = iv.wrapping_add((pos / 16) as u128);
+                let ks = self.encrypt_block(&counter.to_be_bytes());
+                let end = b.min((pos / 16 + 1) * 16);
+                for p in pos..end {
+                    data[p as usize] ^= ks[(p % 16) as usize];
+                }
+                pos = end;
+            }
+        }
+    }
+}
+
+/// The spans of a file that the file cipher covers: the first `head` bytes,
+/// then `enc` of every `enc + skip`, then all of the last `tail` bytes.
+///
+/// ```
+/// assert_eq!(
+///     rpf9::crypto::stripes(0x5000, 0x400, 0x400, 0x1c00, 0),
+///     [(0, 0x400), (0x400, 0x800), (0x2400, 0x2800), (0x4400, 0x4800)]
+/// );
+/// ```
+pub fn stripes(len: u64, head: u64, enc: u64, skip: u64, tail: u64) -> Vec<(u64, u64)> {
+    let head = head.min(len);
+    let striped_end = len.saturating_sub(tail).max(head);
+    let mut out = Vec::new();
+    if head > 0 {
+        out.push((0, head));
+    }
+    let mut pos = head;
+    while enc > 0 && pos < striped_end {
+        out.push((pos, (pos + enc).min(striped_end)));
+        pos += enc + skip;
+    }
+    if striped_end < len {
+        out.push((striped_end, len));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -398,6 +667,19 @@ mod tests {
             schedule.decrypt_cbc(&mut data, &TAG_IV);
             assert_eq!(data, plain, "key {index}");
         }
+    }
+
+    #[test]
+    fn stripes_cover_head_then_every_period() {
+        assert_eq!(
+            stripes(0x5000, 0x400, 0x400, 0x1c00, 0),
+            [(0, 0x400), (0x400, 0x800), (0x2400, 0x2800), (0x4400, 0x4800)]
+        );
+        assert_eq!(
+            stripes(0x1270, 0, 0x1000, 0, 0),
+            [(0, 0x1000), (0x1000, 0x1270)]
+        );
+        assert_eq!(stripes(0x100, 0x400, 0x400, 0x1c00, 0), [(0, 0x100)]);
     }
 
     #[test]

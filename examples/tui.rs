@@ -3,6 +3,7 @@
 //! ```sh
 //! cargo run --example tui -- path/to/archive.rpf
 //! cargo run --example tui -- path/to/archive.rpf --out extracted
+//! cargo run --example tui -- path/to/archive.rpf --names path/to/hash-database
 //! ```
 
 use clap::Parser;
@@ -52,11 +53,16 @@ struct Args {
     /// Directory for extracted entries.
     #[arg(short, long, value_name = "DIR", default_value = "rpf9-out")]
     out: PathBuf,
+
+    /// Optional name dictionary or hash-database directory.
+    #[arg(long, value_name = "FILE_OR_DIR")]
+    names: Option<PathBuf>,
 }
 
 struct App<'a> {
     name: String,
     rpf: Rpf<'a>,
+    dict: Option<rpf9::Dict>,
     state: ListState,
     focus: Focus,
     selected: BTreeSet<usize>,
@@ -71,7 +77,7 @@ struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(name: String, rpf: Rpf<'a>, out: PathBuf) -> Self {
+    fn new(name: String, rpf: Rpf<'a>, dict: Option<rpf9::Dict>, out: PathBuf) -> Self {
         let mut state = ListState::default();
         if !rpf.entries().is_empty() {
             state.select(Some(0));
@@ -79,6 +85,7 @@ impl<'a> App<'a> {
         let mut app = Self {
             name,
             rpf,
+            dict,
             state,
             focus: Focus::Entries,
             selected: BTreeSet::new(),
@@ -169,7 +176,7 @@ impl<'a> App<'a> {
             };
             match self.rpf.read(entry) {
                 Ok(bytes) => {
-                    let name = format!("{:08x}.{}", entry.offset, rpf9::reader::sniff_ext(&bytes));
+                    let name = self.rpf.entry_name(entry, self.dict.as_ref());
                     match fs::write(out.join(name), &bytes) {
                         Ok(()) => written += 1,
                         Err(_) => failed += 1,
@@ -360,29 +367,24 @@ impl<'a> App<'a> {
                 )),
             ]),
             Line::from(vec![
-                Span::styled("version ", Style::default().fg(Color::DarkGray)),
+                Span::styled("columns ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("{}.{}", h.version_high, h.version_low),
+                    format!("{} (+{} trailer)", h.columns, h.trailer_columns),
                     Style::default().fg(Color::Yellow),
                 ),
-                Span::styled("   gen ", Style::default().fg(Color::DarkGray)),
+                Span::styled("   section A ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("{:#x}", h.generation()),
+                    format!("{}", h.chunk_dir_len()),
                     Style::default().fg(Color::Yellow),
                 ),
-                Span::styled("   flags ", Style::default().fg(Color::DarkGray)),
+                Span::styled("   class ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("{:#x}", h.flags),
+                    format!("{:#x}", h.class),
                     Style::default().fg(Color::Yellow),
                 ),
-                Span::styled("   payload ", Style::default().fg(Color::DarkGray)),
+                Span::styled("   toc ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("{:#x}", h.payload_start),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled("   split ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{:#x}", h.split),
+                    format!("{:#x}..{:#x}", rpf9::HEADER_SIZE, h.toc_end()),
                     Style::default().fg(Color::Yellow),
                 ),
                 Span::styled("   trailer ", Style::default().fg(Color::DarkGray)),
@@ -434,6 +436,10 @@ impl<'a> App<'a> {
                         Style::default().fg(Color::Cyan),
                     ),
                     Span::styled(if zlib { "zlib" } else { "raw " }, style),
+                    Span::styled(
+                        self.rpf.entry_name(entry, self.dict.as_ref()),
+                        Style::default().fg(Color::White),
+                    ),
                 ]))
             })
             .collect();
@@ -467,17 +473,21 @@ impl<'a> App<'a> {
         };
         let title = match self.current() {
             Some(entry) => format!(
-                " entry #{:04}   {:#x}..{:#x}   {} bytes   {}{} ",
+                " entry #{:04}   {:#x}..{:#x}   stored {} bytes   decoded {}{}{}   {} ",
                 entry.index,
                 entry.offset,
                 entry.offset + entry.size,
                 entry.size,
-                if self.preview_text { "text" } else { "hex" },
-                if entry.is_zlib(self.rpf.data()) {
+                entry.decoded_size.unwrap_or(entry.size),
+                if self.preview_text { "   text" } else { "   hex" },
+                if !entry.chunks.is_empty() {
+                    " · chunked"
+                } else if entry.is_zlib(self.rpf.data()) {
                     " · zlib"
                 } else {
                     ""
-                }
+                },
+                self.rpf.entry_name(entry, self.dict.as_ref())
             ),
             None => " preview ".into(),
         };
@@ -622,8 +632,15 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     };
+    let dict = match args.names.as_ref().map(rpf9::Dict::load).transpose() {
+        Ok(dict) => dict,
+        Err(error) => {
+            eprintln!("{}: {error}", args.names.as_ref().unwrap().display());
+            std::process::exit(2);
+        }
+    };
     let name = args.archive.display().to_string();
-    let mut app = App::new(name, rpf, args.out);
+    let mut app = App::new(name, rpf, dict, args.out);
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal);
     ratatui::restore();

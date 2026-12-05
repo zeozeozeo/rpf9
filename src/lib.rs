@@ -1,7 +1,11 @@
+#![warn(missing_docs)]
+
 //! RPF9 archive reader.
 //!
-//! The record tables are recovered from the bytes on disk using the cipher and
-//! key material embedded from the game executable; the directory is not carved.
+//! Parses the encrypted TOC column store, both the 24-byte and 20-byte compact
+//! location records, name-hash columns, chunk tables, the per-entry file
+//! cipher and trailer digest/array columns. Nested archives are opened with
+//! [`Rpf::nested`].
 //!
 //! ```
 //! # fn demo(data: &[u8]) -> rpf9::Result<()> {
@@ -15,6 +19,7 @@
 pub mod crypto;
 mod entry;
 mod keyring;
+pub mod names;
 pub mod reader;
 
 pub mod error;
@@ -22,14 +27,15 @@ pub mod header;
 #[cfg(feature = "mmap")]
 pub mod mmap;
 
+/// Archive magic, the bytes `9FPR` on disk.
 pub const MAGIC: [u8; 4] = *b"9FPR";
+/// Plaintext header size.
 pub const HEADER_SIZE: usize = 0x40;
 
-pub const RECORD_SIZE: usize = 16;
-
-pub use entry::Entry;
+pub use entry::{Chunk, Cipher, Entry, TrailerValue};
 pub use error::{Error, Result};
 pub use header::Header;
 #[cfg(feature = "mmap")]
 pub use mmap::MappedFile;
+pub use names::Dict;
 pub use reader::Rpf;
