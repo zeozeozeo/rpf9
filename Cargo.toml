@@ -4,6 +4,12 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "RPF9 archive reader"
+license = "Unlicense"
+readme = "README.md"
+repository = "https://github.com/zeozeozeo/rpf9"
+documentation = "https://docs.rs/rpf9"
+keywords = ["rpf", "rpf9", "archive", "parser", "file-format"]
+categories = ["parser-implementations", "filesystem"]
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = [
